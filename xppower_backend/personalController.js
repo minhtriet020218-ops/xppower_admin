@@ -1,6 +1,7 @@
 // xppower_backend/personalController.js
 // API Trang cá nhân: lịch chấm công, xin nghỉ, đổi ca, đặt cơm. Mọi route đã qua requireAuth (req.user).
 const pool = require('./db');
+const { mapAssetRow } = require('./assetMapper');
 
 const TZ = process.env.APP_TZ || 'Asia/Ho_Chi_Minh';
 const SHIFTS = ['ca HC', 'ca DL', 'Ca 1', 'Ca 2', 'Ca 3'];
@@ -23,6 +24,26 @@ const dayDiff = (from, to) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.p
 const bad = (res, message) => res.status(400).json({ message });
 
 const optStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+
+/**
+ * Chạy fn(client) trong transaction có khóa theo user, để bước "kiểm tra trùng" + "INSERT"
+ * không bị 2 request song song (bấm gửi 2 lần) cùng vượt qua.
+ */
+async function withUserLock(scope, username, fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${scope}:${username}`]);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
 
 // ---------------------------------------------------------------- Hồ sơ & thiết bị của chính mình
 // GET /api/v1/personal/me
@@ -52,31 +73,6 @@ exports.getMe = async (req, res) => {
   }
 };
 
-const mapAsset = (r) => ({
-  id: String(r.id),
-  itAssetCode: r.it_asset_code,
-  hostname: r.hostname,
-  category: r.category,
-  product: r.product,
-  productionLine: r.production_line,
-  financeAssetCode: r.finance_asset_code,
-  poInvoice: r.po_invoice,
-  serialNumber: r.serial_number,
-  computerDescription: r.computer_description,
-  assetStatus: r.asset_status,
-  staffCode: r.staff_code,
-  assignedTo: r.assigned_to,
-  mailUser: r.mail_user,
-  department: r.department,
-  managedBy: r.managed_by,
-  managedByGroup: r.managed_by_group,
-  purchaseDate: r.purchase_date,
-  note: r.note,
-  imageUrl: r.image_url,
-  macAddressWireless: r.mac_address_wireless,
-  macAddressLan: r.mac_address_lan,
-  ipAddress: r.ip_address,
-});
 
 // GET /api/v1/personal/assets -> { owned, managed }
 exports.getMyAssets = async (req, res) => {
@@ -85,19 +81,22 @@ exports.getMyAssets = async (req, res) => {
     const u = me.rows[0];
     if (!u) return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
 
-    const owned = await pool.query(
-      `SELECT * FROM assets
-        WHERE lower(staff_code) = lower($1) OR ($2 <> '' AND lower(mail_user) = lower($2))
-        ORDER BY created_at DESC`,
-      [u.username, u.email || ''],
-    );
-    const managed = await pool.query(
-      `SELECT * FROM assets
-        WHERE lower(managed_by) = lower($1) OR lower(managed_by) = lower($2)
-        ORDER BY created_at DESC`,
-      [u.username, u.full_name || u.username],
-    );
-    res.json({ owned: owned.rows.map(mapAsset), managed: managed.rows.map(mapAsset) });
+    // Hai truy vấn độc lập -> chạy song song
+    const [owned, managed] = await Promise.all([
+      pool.query(
+        `SELECT * FROM assets
+          WHERE lower(staff_code) = lower($1) OR ($2 <> '' AND lower(mail_user) = lower($2))
+          ORDER BY created_at DESC`,
+        [u.username, u.email || ''],
+      ),
+      pool.query(
+        `SELECT * FROM assets
+          WHERE lower(managed_by) IN (lower($1), lower($2))
+          ORDER BY created_at DESC`,
+        [u.username, u.full_name || u.username],
+      ),
+    ]);
+    res.json({ owned: owned.rows.map(mapAssetRow), managed: managed.rows.map(mapAssetRow) });
   } catch (err) {
     console.error('Lỗi lấy thiết bị cá nhân:', err);
     res.status(500).json({ message: 'Không thể tải danh sách thiết bị.' });
@@ -181,20 +180,23 @@ exports.createLeaveRequest = async (req, res) => {
   if (b.duration !== 'Cả ngày' && b.fromDate !== b.toDate) return bad(res, 'Nghỉ nửa ngày chỉ áp dụng cho một ngày duy nhất.');
 
   try {
-    const overlap = await pool.query(
-      `SELECT 1 FROM leave_requests
-        WHERE username = $1 AND status <> 'Từ chối' AND from_date <= $3::date AND to_date >= $2::date LIMIT 1`,
-      [req.user.username, b.fromDate, b.toDate],
-    );
-    if (overlap.rows.length > 0) return res.status(409).json({ message: 'Khoảng ngày này trùng với một đơn nghỉ khác của bạn.' });
-
-    const { rows } = await pool.query(
-      `INSERT INTO leave_requests (username, manager_email, leader_email, supervisor_email, leave_type, duration, from_date, to_date, reason)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-       RETURNING ${LEAVE_COLS}`,
-      [req.user.username, managerEmail, leaderEmail, supervisorEmail, b.leaveType, b.duration, b.fromDate, b.toDate, reason],
-    );
-    res.status(201).json(mapLeave(rows[0]));
+    const row = await withUserLock('leave', req.user.username, async (db) => {
+      const overlap = await db.query(
+        `SELECT 1 FROM leave_requests
+          WHERE username = $1 AND status <> 'Từ chối' AND from_date <= $3::date AND to_date >= $2::date LIMIT 1`,
+        [req.user.username, b.fromDate, b.toDate],
+      );
+      if (overlap.rows.length > 0) return null;
+      const { rows } = await db.query(
+        `INSERT INTO leave_requests (username, manager_email, leader_email, supervisor_email, leave_type, duration, from_date, to_date, reason)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         RETURNING ${LEAVE_COLS}`,
+        [req.user.username, managerEmail, leaderEmail, supervisorEmail, b.leaveType, b.duration, b.fromDate, b.toDate, reason],
+      );
+      return rows[0];
+    });
+    if (!row) return res.status(409).json({ message: 'Khoảng ngày này trùng với một đơn nghỉ khác của bạn.' });
+    res.status(201).json(mapLeave(row));
   } catch (err) {
     console.error('Lỗi tạo đơn nghỉ phép:', err);
     res.status(500).json({ message: 'Không thể gửi đơn nghỉ phép.' });
@@ -236,18 +238,21 @@ exports.createShiftChange = async (req, res) => {
   if (reason.length > 200) return bad(res, 'Lý do tối đa 200 ký tự.');
 
   try {
-    const pending = await pool.query(
-      `SELECT 1 FROM shift_change_requests WHERE username = $1 AND status = 'Chờ duyệt' LIMIT 1`,
-      [req.user.username],
-    );
-    if (pending.rows.length > 0) return res.status(409).json({ message: 'Bạn đang có một yêu cầu đổi ca chờ duyệt.' });
-
-    const { rows } = await pool.query(
-      `INSERT INTO shift_change_requests (username, current_shift, desired_shift, reason)
-       VALUES ($1,$2,$3,$4) RETURNING *`,
-      [req.user.username, currentShift, b.desiredShift, reason],
-    );
-    res.status(201).json(mapShift(rows[0]));
+    const row = await withUserLock('shift', req.user.username, async (db) => {
+      const pending = await db.query(
+        `SELECT 1 FROM shift_change_requests WHERE username = $1 AND status = 'Chờ duyệt' LIMIT 1`,
+        [req.user.username],
+      );
+      if (pending.rows.length > 0) return null;
+      const { rows } = await db.query(
+        `INSERT INTO shift_change_requests (username, current_shift, desired_shift, reason)
+         VALUES ($1,$2,$3,$4) RETURNING *`,
+        [req.user.username, currentShift, b.desiredShift, reason],
+      );
+      return rows[0];
+    });
+    if (!row) return res.status(409).json({ message: 'Bạn đang có một yêu cầu đổi ca chờ duyệt.' });
+    res.status(201).json(mapShift(row));
   } catch (err) {
     console.error('Lỗi tạo yêu cầu đổi ca:', err);
     res.status(500).json({ message: 'Không thể gửi yêu cầu đổi ca.' });

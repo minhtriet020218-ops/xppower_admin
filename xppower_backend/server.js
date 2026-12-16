@@ -1,33 +1,59 @@
 const express = require('express');
 const cors = require('cors');
-const pool = require('./db'); // Sử dụng pool chung
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const pool = require('./db'); // Sử dụng pool chung
 const staffController = require('./staffController');
 const userController = require('./userController');
-const { signToken, requireAuth, requireAdmin, createLimiter, safeEqual } = require('./authToken');
-const { initPersonalTables } = require('./personalDb');
 const personalController = require('./personalController');
-const attendanceController = require('./attendanceController');
+const { initPersonalTables } = require('./personalDb');
+const { ASSET_FIELDS, mapAssetRow, cleanValue } = require('./assetMapper');
+const {
+  signToken, requireAuth, requireAdmin, requireEdit, createLimiter,
+  hashPassword, verifyPassword, isHashed,
+} = require('./authToken');
+
+// attendanceController hỏng/thiếu không được kéo sập toàn bộ server: các API khác vẫn chạy, API vân tay trả 503.
+let attendanceController;
+try {
+  attendanceController = require('./attendanceController');
+} catch (err) {
+  console.error('❌ Không nạp được attendanceController.js — API chấm công vân tay tạm tắt:', err.message);
+  const unavailable = (req, res) => res.status(503).json({ message: 'Chức năng chấm công vân tay đang tạm ngưng.' });
+  attendanceController = new Proxy({}, { get: () => unavailable });
+}
 
 const app = express();
-const PORT = 8080;
+const PORT = Number(process.env.PORT) || 8080;
 
 // Tin header X-Forwarded-For chỉ khi request đến từ chính máy này (cloudflared/nginx chạy cùng máy)
 app.set('trust proxy', 'loopback');
-const loginLimiter = createLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+app.disable('x-powered-by');
 
-app.use(cors());
-app.use(express.json());
+// Đặt CORS_ORIGINS="https://a.com,http://localhost:5173" để chỉ cho phép các origin đó; bỏ trống = cho phép tất cả như trước.
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+app.use(cors(CORS_ORIGINS.length ? { origin: CORS_ORIGINS } : undefined));
+
+// Header bảo mật cơ bản (thay cho helmet, không cần cài thêm thư viện)
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+  });
+  next();
+});
+
+app.use(express.json({ limit: '1mb' }));
 
 // --- CẤU HÌNH UPLOAD HÌNH ẢNH TÀI SẢN ---
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 // Tên file là UUID ngẫu nhiên (không dùng tên gốc) nên có thể cache vô thời hạn
-app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '30d', immutable: true }));
+app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '30d', immutable: true, index: false, dotfiles: 'deny' }));
 
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
 const IMAGE_EXTENSIONS = {
@@ -43,7 +69,7 @@ const upload = multer({
     // Đuôi file lấy theo mimetype đã whitelist, không tin tên file do client gửi
     filename: (req, file, cb) => cb(null, crypto.randomUUID() + IMAGE_EXTENSIONS[file.mimetype]),
   }),
-  limits: { fileSize: MAX_IMAGE_SIZE, files: 1 },
+  limits: { fileSize: MAX_IMAGE_SIZE, files: 1, fields: 50 },
   fileFilter: (req, file, cb) => {
     if (IMAGE_EXTENSIONS[file.mimetype]) return cb(null, true);
     cb(new Error('Chỉ hỗ trợ ảnh JPG, PNG, WEBP hoặc GIF!'));
@@ -67,13 +93,12 @@ const removeImageFile = async (imageUrl) => {
   } catch (_) { /* file không còn tồn tại thì bỏ qua */ }
 };
 
-pool.connect()
-  .then(() => console.log('✅ Đã kết nối thành công với PostgreSQL! Dữ liệu được lưu vĩnh viễn.'))
-  .catch(err => console.error('❌ Lỗi kết nối PostgreSQL:', err));
+const isId = (v) => /^\d+$/.test(String(v));
+const toInt = (v) => parseInt(v, 10) || 0;
 
-// --- TỰ ĐỘNG TẠO BẢNG ASSETS NẾU CHƯA TỒN TẠI ---
+// ============================================================ KHỞI TẠO DATABASE
 const initDatabase = async () => {
-  const createTableQuery = `
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS assets (
       id SERIAL PRIMARY KEY,
       it_asset_code VARCHAR(255) UNIQUE NOT NULL,
@@ -97,8 +122,6 @@ const initDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    
-
     CREATE TABLE IF NOT EXISTS staff (
       id SERIAL PRIMARY KEY,
       staff_code VARCHAR(50) UNIQUE NOT NULL,
@@ -111,7 +134,7 @@ const initDatabase = async () => {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    -- 🟢 TẠO BẢNG USERS CHO TRUNG TÂM CÀI ĐẶT & PHÂN QUYỀN
+    -- Bảng users cho trung tâm cài đặt & phân quyền
     CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
       username VARCHAR(50) UNIQUE NOT NULL,
@@ -124,63 +147,58 @@ const initDatabase = async () => {
       permissions JSONB DEFAULT '[]'::jsonb,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
-  `;
-  try {
-    await pool.query(createTableQuery);
-    // Migration: thêm cột lưu đường dẫn hình ảnh (an toàn với bảng đã có dữ liệu)
-    await pool.query('ALTER TABLE assets ADD COLUMN IF NOT EXISTS image_url VARCHAR(500)');
-    // Migration: thông tin mạng của thiết bị
-    await pool.query(`
-      ALTER TABLE assets
-        ADD COLUMN IF NOT EXISTS mac_address_wireless VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS mac_address_lan VARCHAR(50),
-        ADD COLUMN IF NOT EXISTS ip_address VARCHAR(100)
-    `);
-    
-    // Kiểm tra nếu bảng chưa có dữ liệu thì tiến hành seed dữ liệu mẫu
-    const checkCount = await pool.query('SELECT COUNT(*) FROM assets');
-    if (parseInt(checkCount.rows[0].count) === 0) {
-      await pool.query(`
-        INSERT INTO assets (
-          it_asset_code, hostname, category, product, production_line,
-          finance_asset_code, po_invoice, serial_number, computer_description,
-          asset_status, staff_code, assigned_to, department
-        ) VALUES 
-        ('ASSET-1215', 'PC-VN-01', 'Laptop', 'Dell Vostro', 'PS Production', 'TOOL-01', 'PO-991', '5KSGHB3', 'Dell Vostro 3400, i7', 'In Stock', 'VN2612246', 'Nguyen Van A', 'PS Production'),
-        ('ASSET-1216', 'PC-VN-02', 'Monitor', 'Dell UltraSharp', 'ENG-PS-IDL', 'TOOL-02', 'PO-992', '7X99LP2', 'Man hinh 24 inch', 'In Use', 'VN2612247', 'Tran Van B', 'ENG-PS-IDL'),
-        ('ASSET-1217', 'PC-VN-03', 'Desktop', 'HP ProDesk', 'IE-IDL', 'TOOL-03', 'PO-993', 'MXL239', 'HP ProDesk 400', 'In Use', 'VN2612248', 'Le Thi C', 'IE-IDL');
-      `);
-      console.log('🌱 Đã nạp dữ liệu mẫu thành công vào xppower_db!');
-    }
-    // 🟢 Seed dữ liệu mẫu (150 nhân viên) cho bảng staff nếu trống
-    const checkStaffCount = await pool.query('SELECT COUNT(*) FROM staff');
-    if (parseInt(checkStaffCount.rows[0].count) === 0) {
-      await pool.query(`
-        INSERT INTO staff (staff_code, full_name, position, department, email, hire_date, shift)
-        SELECT 
-            'VN' || (2610768 + i)::text AS staff_code,
-            (ARRAY['Nguyễn', 'Trần', 'Lê', 'Phạm', 'Hoàng', 'Vũ', 'Đỗ', 'Bùi'])[floor(random() * 8 + 1)] || ' ' ||
-            (ARRAY['Văn', 'Thị', 'Minh', 'Hoàng', 'Thụy', 'Anh', 'Quang', 'Đức'])[floor(random() * 8 + 1)] || ' ' ||
-            (ARRAY['Anh', 'Bình', 'Chân', 'Dũng', 'Giang', 'Hà', 'Hùng', 'Linh', 'Mai', 'Nam', 'Tùng', 'Vinh'])[floor(random() * 12 + 1)] AS full_name,
-            (ARRAY['Intern', 'Staff', 'Engineer', 'Team Leader', 'Manager'])[floor(random() * 5 + 1)] AS position,
-            (ARRAY['CUSTOMS', 'PS Production', 'Engineering', 'FINANCE', 'QA/QC'])[floor(random() * 5 + 1)] AS department,
-            'employee' || i || '@xppower.com' AS email,
-            TO_CHAR(CURRENT_DATE - (floor(random() * 365)::int * INTERVAL '1 day'), 'DD/MM/YYYY') AS hire_date,
-            (ARRAY['Ca 1 (Sáng)', 'Ca 2 (Chiều)', 'Ca 3 (Đêm)', '-- Chưa gán --'])[floor(random() * 4 + 1)] AS shift
-        FROM generate_series(1, 150) AS s(i);
-      `);
-      console.log('🌱 Đã nạp tự động 150 nhân viên mẫu vào bảng staff!');
-    }
-  } catch (err) {
-    console.error('❌ Lỗi khởi tạo database:', err);
-  }
-  
-};
-initDatabase();
 
-// --- KHỞI TẠO BẢNG CANTEEN ---
+    -- Migration (an toàn với bảng đã có dữ liệu)
+    ALTER TABLE assets
+      ADD COLUMN IF NOT EXISTS image_url VARCHAR(500),
+      ADD COLUMN IF NOT EXISTS mac_address_wireless VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS mac_address_lan VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS ip_address VARCHAR(100);
+
+    -- Index cho danh sách sắp theo ngày tạo và cho Trang cá nhân (tìm thiết bị theo người dùng)
+    CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_assets_staff_lower ON assets(lower(staff_code));
+    CREATE INDEX IF NOT EXISTS idx_assets_managed_lower ON assets(lower(managed_by));
+  `);
+
+  // Seed dữ liệu mẫu nếu bảng trống (EXISTS nhanh hơn COUNT(*) trên bảng lớn)
+  const { rows: [empty] } = await pool.query(`
+    SELECT NOT EXISTS (SELECT 1 FROM assets) AS assets, NOT EXISTS (SELECT 1 FROM staff) AS staff`);
+
+  if (empty.assets) {
+    await pool.query(`
+      INSERT INTO assets (
+        it_asset_code, hostname, category, product, production_line,
+        finance_asset_code, po_invoice, serial_number, computer_description,
+        asset_status, staff_code, assigned_to, department
+      ) VALUES
+      ('ASSET-1215', 'PC-VN-01', 'Laptop', 'Dell Vostro', 'PS Production', 'TOOL-01', 'PO-991', '5KSGHB3', 'Dell Vostro 3400, i7', 'In Stock', 'VN2612246', 'Nguyen Van A', 'PS Production'),
+      ('ASSET-1216', 'PC-VN-02', 'Monitor', 'Dell UltraSharp', 'ENG-PS-IDL', 'TOOL-02', 'PO-992', '7X99LP2', 'Man hinh 24 inch', 'In Use', 'VN2612247', 'Tran Van B', 'ENG-PS-IDL'),
+      ('ASSET-1217', 'PC-VN-03', 'Desktop', 'HP ProDesk', 'IE-IDL', 'TOOL-03', 'PO-993', 'MXL239', 'HP ProDesk 400', 'In Use', 'VN2612248', 'Le Thi C', 'IE-IDL')
+      ON CONFLICT (it_asset_code) DO NOTHING`);
+    console.log('🌱 Đã nạp dữ liệu mẫu tài sản!');
+  }
+  if (empty.staff) {
+    await pool.query(`
+      INSERT INTO staff (staff_code, full_name, position, department, email, hire_date, shift)
+      SELECT
+          'VN' || (2610768 + i)::text,
+          (ARRAY['Nguyễn', 'Trần', 'Lê', 'Phạm', 'Hoàng', 'Vũ', 'Đỗ', 'Bùi'])[floor(random() * 8 + 1)] || ' ' ||
+          (ARRAY['Văn', 'Thị', 'Minh', 'Hoàng', 'Thụy', 'Anh', 'Quang', 'Đức'])[floor(random() * 8 + 1)] || ' ' ||
+          (ARRAY['Anh', 'Bình', 'Chân', 'Dũng', 'Giang', 'Hà', 'Hùng', 'Linh', 'Mai', 'Nam', 'Tùng', 'Vinh'])[floor(random() * 12 + 1)],
+          (ARRAY['Intern', 'Staff', 'Engineer', 'Team Leader', 'Manager'])[floor(random() * 5 + 1)],
+          (ARRAY['CUSTOMS', 'PS Production', 'Engineering', 'FINANCE', 'QA/QC'])[floor(random() * 5 + 1)],
+          'employee' || i || '@xppower.com',
+          TO_CHAR(CURRENT_DATE - (floor(random() * 365)::int * INTERVAL '1 day'), 'DD/MM/YYYY'),
+          (ARRAY['Ca 1 (Sáng)', 'Ca 2 (Chiều)', 'Ca 3 (Đêm)', '-- Chưa gán --'])[floor(random() * 4 + 1)]
+      FROM generate_series(1, 150) AS s(i)
+      ON CONFLICT (staff_code) DO NOTHING`);
+    console.log('🌱 Đã nạp tự động 150 nhân viên mẫu vào bảng staff!');
+  };
+};
+
 const initCanteenDatabase = async () => {
-  const canteenTablesQuery = `
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS canteen_deadlines (
       id SERIAL PRIMARY KEY,
       shift_name VARCHAR(50) UNIQUE NOT NULL,
@@ -218,410 +236,264 @@ const initCanteenDatabase = async () => {
       company VARCHAR(150),
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
-  `;
-  try {
-    await pool.query(canteenTablesQuery);
-    console.log('🌱 Đã khởi tạo bảng Canteen thành công!');
-  } catch (err) {
-    console.error('❌ Lỗi khởi tạo bảng Canteen:', err);
-  }
+  `);
 };
-initCanteenDatabase();
 
-/**
- * 0. Kiểm tra nhanh: mở http://localhost:8080/api/v1/health trên trình duyệt.
- *    Thấy JSON {"imageUpload":true} nghĩa là đang chạy đúng bản server có hỗ trợ upload ảnh.
- */
-app.get('/api/v1/health', (req, res) => res.json({ status: 'ok', imageUpload: true, uploadDir: UPLOAD_DIR }));
-
-/**
- * 1. API Đăng nhập
- */
-app.post('/api/v1/auth/login', async (req, res) => {
-  const { username, passwordHash } = req.body || {};
-  const limitKey = `${req.ip}|${String(username).toLowerCase()}`;
-  if (loginLimiter.isBlocked(limitKey)) {
-    return res.status(429).json({ message: `Đăng nhập sai quá nhiều lần. Thử lại sau ${Math.ceil(loginLimiter.retryAfterSec(limitKey) / 60)} phút.` });
-  }
+// ============================================================ API CÔNG KHAI
+/** Kiểm tra nhanh: mở /api/v1/health, thấy {"status":"ok"} là server + DB đang chạy. */
+app.get('/api/v1/health', async (req, res) => {
   try {
-    // Truy vấn tìm user trong database
-    const result = await pool.query('SELECT * FROM users WHERE username = $1 AND status = $2', [username, 'Hoạt động']);
-    
-    if (result.rows.length === 0) {
-      loginLimiter.fail(limitKey);
-      return res.status(401).json({ message: 'Tên đăng nhập không tồn tại hoặc tài khoản đã bị khóa!' });
-    }
+    await pool.query('SELECT 1');
+    res.json({ status: 'ok', db: true, imageUpload: true });
+  } catch {
+    res.status(503).json({ status: 'degraded', db: false, imageUpload: true });
+  }
+});
 
-    const user = result.rows[0];
+// Giới hạn: 10 lần sai / (IP + username) và 50 lần sai / IP trong 15 phút (chống dò nhiều username từ 1 IP)
+const loginLimiter = createLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+const ipLimiter = createLimiter({ max: 50, windowMs: 15 * 60 * 1000 });
+const LOGIN_FAILED = 'Tên đăng nhập hoặc mật khẩu không đúng, hoặc tài khoản đã bị khóa!';
 
-    // Kiểm tra mật khẩu (có thể so sánh trực tiếp hoặc qua mã hóa tùy hệ thống của bạn)
-    // Đã BỎ ngoại lệ "mật khẩu 123456 vào được mọi tài khoản" (lỗ hổng nghiêm trọng khi đưa server ra internet).
-    // Tài khoản có mật khẩu mặc định 123456 trong DB vẫn đăng nhập được vì khớp chính xác.
-    if (!safeEqual(user.password_hash, passwordHash)) {
-      loginLimiter.fail(limitKey);
-      return res.status(401).json({ message: 'Mật khẩu không chính xác!' });
+app.post('/api/v1/auth/login', async (req, res, next) => {
+  const body = req.body || {};
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  // Frontend hiện gửi mật khẩu ở field "passwordHash"; nhận thêm "password" cho đúng tên gọi.
+  const password = typeof body.passwordHash === 'string' ? body.passwordHash : body.password;
+  if (!username || typeof password !== 'string' || !password) {
+    return res.status(400).json({ message: 'Vui lòng nhập tên đăng nhập và mật khẩu.' });
+  }
+
+  const userKey = `${req.ip}|${username.toLowerCase()}`;
+  for (const [limiter, key] of [[ipLimiter, req.ip], [loginLimiter, userKey]]) {
+    if (limiter.isBlocked(key)) {
+      return res.status(429).json({ message: `Đăng nhập sai quá nhiều lần. Thử lại sau ${Math.ceil(limiter.retryAfterSec(key) / 60)} phút.` });
     }
-    loginLimiter.reset(limitKey);
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, username, full_name, role, password_hash FROM users WHERE username = $1 AND status = 'Hoạt động'`,
+      [username],
+    );
+    const user = rows[0];
+
+    // Luôn chạy verifyPassword (kể cả khi không có user) để thời gian phản hồi như nhau -> không dò được username.
+    const ok = await verifyPassword(user?.password_hash, password);
+    if (!user || !ok) {
+      loginLimiter.fail(userKey);
+      ipLimiter.fail(req.ip);
+      return res.status(401).json({ message: LOGIN_FAILED });
+    }
+    loginLimiter.reset(userKey);
+
+    // Mật khẩu cũ còn lưu dạng chữ thường -> băm lại ngay (tự chuyển đổi dần, không cần script migration)
+    if (!isHashed(user.password_hash)) {
+      pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await hashPassword(password), user.id])
+        .catch((err) => console.error('Không băm lại được mật khẩu cũ:', err.message));
+    }
 
     return res.status(200).json({
       token: signToken(user), // token có chữ ký HMAC, hết hạn sau 12 giờ
       username: user.username,
       fullName: user.full_name,
-      role: user.role
+      role: user.role,
     });
   } catch (err) {
-    console.error('Lỗi đăng nhập:', err);
-    return res.status(500).json({ message: 'Lỗi server khi đăng nhập' });
+    next(err);
   }
 });
 
-// 🔒 Từ đây trở xuống mọi API /api/v1 đều bắt buộc có token hợp lệ.
+// 🔒 Từ đây trở xuống mọi API /api/v1 đều bắt buộc có token hợp lệ + tài khoản còn hoạt động.
 app.use('/api/v1', requireAuth);
 
-// Map dòng DB (snake_case) sang DTO của Frontend (camelCase)
-const mapAssetRow = (row) => ({
-  id: row.id.toString(),
-  itAssetCode: row.it_asset_code,
-  hostname: row.hostname,
-  category: row.category,
-  product: row.product,
-  productionLine: row.production_line,
-  financeAssetCode: row.finance_asset_code,
-  poInvoice: row.po_invoice,
-  serialNumber: row.serial_number,
-  computerDescription: row.computer_description,
-  assetStatus: row.asset_status,
-  staffCode: row.staff_code,
-  assignedTo: row.assigned_to,
-  mailUser: row.mail_user,
-  department: row.department,
-  managedBy: row.managed_by,
-  managedByGroup: row.managed_by_group,
-  purchaseDate: row.purchase_date,
-  note: row.note,
-  imageUrl: row.image_url,
-  macAddressWireless: row.mac_address_wireless,
-  macAddressLan: row.mac_address_lan,
-  ipAddress: row.ip_address,
-});
+// ============================================================ TÀI SẢN
+const ASSET_TAB = 'Quản lý tài sản';
 
-/**
- * 2. API Lấy danh sách tài sản: GET /api/v1/assets
- */
-app.get('/api/v1/assets', async (req, res) => {
+app.get('/api/v1/assets', async (req, res, next) => {
   try {
-    const result = await pool.query('SELECT * FROM assets ORDER BY created_at DESC');
-    return res.status(200).json(result.rows.map(mapAssetRow));
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ message: 'Lỗi server khi lấy danh sách tài sản' });
-  }
+    const { rows } = await pool.query('SELECT * FROM assets ORDER BY created_at DESC, id DESC');
+    res.json(rows.map(mapAssetRow));
+  } catch (err) { next(err); }
 });
 
 /**
- * 3. API Tạo mới tài sản: POST /api/v1/assets
- *    Nhận JSON hoặc multipart/form-data (kèm file ở field "image").
- *    imageUrl luôn do server quyết định, không nhận từ client.
+ * Tạo mới: nhận JSON hoặc multipart/form-data (kèm file ở field "image").
+ * imageUrl luôn do server quyết định, không nhận từ client.
  */
-app.post('/api/v1/assets', uploadImage, async (req, res) => {
-  const {
-    itAssetCode, hostname, category, product, productionLine,
-    financeAssetCode, poInvoice, serialNumber, computerDescription,
-    assetStatus, staffCode, assignedTo, mailUser, department,
-    managedBy, managedByGroup, purchaseDate, note,
-    macAddressWireless, macAddressLan, ipAddress
-  } = req.body || {};
-
+app.post('/api/v1/assets', requireEdit(ASSET_TAB), uploadImage, async (req, res, next) => {
+  const b = req.body || {};
   const imageUrl = req.file ? `/uploads/${req.file.filename}` : null;
+  const itAssetCode = cleanValue(b.itAssetCode);
+  if (!itAssetCode) {
+    await removeImageFile(imageUrl);
+    return res.status(400).json({ message: 'Vui lòng nhập IT Asset Code.' });
+  }
 
-  const query = `
-    INSERT INTO assets (
-      it_asset_code, hostname, category, product, production_line,
-      finance_asset_code, po_invoice, serial_number, computer_description,
-      asset_status, staff_code, assigned_to, mail_user, department,
-      managed_by, managed_by_group, purchase_date, note, image_url,
-      mac_address_wireless, mac_address_lan, ip_address
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
-    RETURNING *;
-  `;
-
-  const values = [
-    itAssetCode, hostname, category, product, productionLine,
-    financeAssetCode, poInvoice, serialNumber, computerDescription,
-    assetStatus || 'In Stock', staffCode, assignedTo, mailUser, department,
-    managedBy, managedByGroup, purchaseDate, note, imageUrl,
-    macAddressWireless, macAddressLan, ipAddress
-  ];
+  const cols = ASSET_FIELDS.map(([, col]) => col).concat('image_url');
+  const values = ASSET_FIELDS.map(([key]) => cleanValue(b[key]) ?? null).concat(imageUrl);
+  values[cols.indexOf('asset_status')] ||= 'In Stock';
 
   try {
-    const result = await pool.query(query, values);
-    return res.status(201).json(mapAssetRow(result.rows[0]));
-  } catch (error) {
-    console.error(error);
+    const { rows } = await pool.query(
+      `INSERT INTO assets (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
+      values,
+    );
+    res.status(201).json(mapAssetRow(rows[0]));
+  } catch (err) {
     await removeImageFile(imageUrl); // không để lại file mồ côi khi tạo thất bại
-    return res.status(400).json({ message: 'Lỗi khi tạo mới tài sản (Mã tài sản có thể bị trùng)' });
+    if (err.code === '23505') return res.status(409).json({ message: `Mã tài sản "${itAssetCode}" đã tồn tại.` });
+    if (err.code === '22001') return res.status(400).json({ message: 'Có trường dữ liệu quá dài.' });
+    next(err);
   }
 });
 
 /**
- * 4. API Cập nhật tài sản: PUT /api/v1/assets/:id
- *    Có file mới -> thay ảnh và xóa ảnh cũ. Không có file -> giữ nguyên ảnh hiện tại.
+ * Cập nhật: chỉ ghi các trường client gửi lên (gửi thiếu không còn bị ghi NULL).
+ * Có file mới -> thay ảnh và xóa ảnh cũ. Không có file -> giữ nguyên ảnh hiện tại.
  */
-app.put('/api/v1/assets/:id', uploadImage, async (req, res) => {
+app.put('/api/v1/assets/:id', requireEdit(ASSET_TAB), uploadImage, async (req, res, next) => {
   const { id } = req.params;
-  const {
-    itAssetCode, hostname, category, product, productionLine,
-    financeAssetCode, poInvoice, serialNumber, computerDescription,
-    assetStatus, staffCode, assignedTo, mailUser, department,
-    managedBy, managedByGroup, purchaseDate, note,
-    macAddressWireless, macAddressLan, ipAddress
-  } = req.body || {};
-
+  const b = req.body || {};
   const newImageUrl = req.file ? `/uploads/${req.file.filename}` : null;
+  const fail = async (status, message) => {
+    await removeImageFile(newImageUrl);
+    return res.status(status).json({ message });
+  };
+  if (!isId(id)) return fail(400, 'ID không hợp lệ.');
 
-  const query = `
-    UPDATE assets SET
-      it_asset_code = $1, hostname = $2, category = $3, product = $4, production_line = $5,
-      finance_asset_code = $6, po_invoice = $7, serial_number = $8, computer_description = $9,
-      asset_status = $10, staff_code = $11, assigned_to = $12, mail_user = $13, department = $14,
-      managed_by = $15, managed_by_group = $16, purchase_date = $17, note = $18,
-      image_url = COALESCE($19, image_url),
-      mac_address_wireless = $20, mac_address_lan = $21, ip_address = $22
-    WHERE id = $23
-    RETURNING *;
-  `;
-
-  const values = [
-    itAssetCode, hostname, category, product, productionLine,
-    financeAssetCode, poInvoice, serialNumber, computerDescription,
-    assetStatus, staffCode, assignedTo, mailUser, department,
-    managedBy, managedByGroup, purchaseDate, note, newImageUrl,
-    macAddressWireless, macAddressLan, ipAddress, id
-  ];
+  const sets = [];
+  const values = [];
+  for (const [key, col] of ASSET_FIELDS) {
+    const v = cleanValue(b[key]);
+    if (v === undefined) continue;
+    if (key === 'itAssetCode' && !v) return fail(400, 'IT Asset Code không được để trống.');
+    values.push(v);
+    sets.push(`${col} = $${values.length}`);
+  }
+  if (newImageUrl) { values.push(newImageUrl); sets.push(`image_url = $${values.length}`); }
+  if (sets.length === 0) return fail(400, 'Không có dữ liệu để cập nhật.');
+  values.push(id);
 
   try {
-    const old = await pool.query('SELECT image_url FROM assets WHERE id = $1', [id]);
-    if (old.rows.length === 0) {
-      await removeImageFile(newImageUrl);
-      return res.status(404).json({ message: 'Không tìm thấy tài sản cần sửa!' });
-    }
-
-    const result = await pool.query(query, values);
-    if (newImageUrl) await removeImageFile(old.rows[0].image_url); // dọn ảnh cũ sau khi update thành công
-    return res.status(200).json(mapAssetRow(result.rows[0]));
-  } catch (error) {
-    console.error(error);
+    // CTE lấy ảnh cũ và cập nhật trong CÙNG một câu lệnh (trước đây 2 truy vấn riêng)
+    const { rows } = await pool.query(
+      `WITH old AS (SELECT id, image_url AS old_image FROM assets WHERE id = $${values.length} FOR UPDATE)
+       UPDATE assets a SET ${sets.join(', ')}
+         FROM old WHERE a.id = old.id
+       RETURNING a.*, old.old_image`,
+      values,
+    );
+    if (rows.length === 0) return fail(404, 'Không tìm thấy tài sản cần sửa!');
+    if (newImageUrl && rows[0].old_image !== newImageUrl) await removeImageFile(rows[0].old_image);
+    res.json(mapAssetRow(rows[0]));
+  } catch (err) {
     await removeImageFile(newImageUrl);
-    return res.status(400).json({ message: 'Lỗi khi cập nhật tài sản' });
+    if (err.code === '23505') return res.status(409).json({ message: 'Mã tài sản đã tồn tại ở thiết bị khác.' });
+    if (err.code === '22001') return res.status(400).json({ message: 'Có trường dữ liệu quá dài.' });
+    next(err);
   }
 });
 
-/**
- * 5. API Xóa tài sản: DELETE /api/v1/assets
- */
-app.delete('/api/v1/assets', async (req, res) => {
+/** Xóa nhiều tài sản: DELETE /api/v1/assets  body { ids: [...] } */
+app.delete('/api/v1/assets', requireEdit(ASSET_TAB), async (req, res, next) => {
   const { ids } = req.body || {};
-  if (!ids || !Array.isArray(ids)) {
+  if (!Array.isArray(ids) || ids.length === 0) {
     return res.status(400).json({ message: 'Danh sách ID không hợp lệ!' });
   }
+  const intIds = [...new Set(ids.filter(isId).map(Number))];
+  if (intIds.length === 0) return res.status(400).json({ message: 'Danh sách ID không hợp lệ!' });
 
   try {
-    // Chuyển mảng string id thành số để xóa an toàn trong PostgreSQL
-    const intIds = ids.map(i => parseInt(i, 10)).filter(Number.isInteger);
-    const old = await pool.query('SELECT image_url FROM assets WHERE id = ANY($1::int[])', [intIds]);
-    await pool.query('DELETE FROM assets WHERE id = ANY($1::int[])', [intIds]);
-    await Promise.all(old.rows.map(r => removeImageFile(r.image_url)));
-    return res.status(200).json({ message: 'Xóa thành công các tài sản đã chọn', deletedIds: ids });
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ message: 'Lỗi khi xóa tài sản từ cơ sở dữ liệu' });
-  }
+    // DELETE ... RETURNING lấy luôn đường dẫn ảnh, thay cho SELECT rồi DELETE
+    const { rows } = await pool.query('DELETE FROM assets WHERE id = ANY($1::int[]) RETURNING id, image_url', [intIds]);
+    await Promise.all(rows.map((r) => removeImageFile(r.image_url)));
+    res.json({ message: 'Xóa thành công các tài sản đã chọn', deletedIds: rows.map((r) => String(r.id)) });
+  } catch (err) { next(err); }
 });
 
-/**
- * 6. API Thống kê Dashboard
- */
-/**
- * 6. API Thống kê Dashboard lấy số liệu thực tế từ PostgreSQL
- */
-app.get('/api/v1/dashboard/stats', async (req, res) => {
+// ============================================================ THỐNG KÊ
+/** Thống kê Dashboard: các truy vấn độc lập chạy song song thay vì tuần tự */
+app.get('/api/v1/dashboard/stats', async (req, res, next) => {
   try {
-    const totalResult = await pool.query('SELECT COUNT(*) FROM assets');
-    const totalAssets = parseInt(totalResult.rows[0].count, 10);
+    const [totals, dept, status, type] = await Promise.all([
+      pool.query(`SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE asset_status = 'In Use') AS active FROM assets`),
+      pool.query(`SELECT COALESCE(department, 'Chưa phân loại') AS name, COUNT(*) AS count FROM assets GROUP BY 1 ORDER BY 2 DESC`),
+      pool.query(`SELECT COALESCE(asset_status, 'In Stock') AS status, COUNT(*) AS count FROM assets GROUP BY 1`),
+      pool.query(`SELECT COALESCE(category, 'Khác') AS type, COUNT(*) AS count FROM assets GROUP BY 1`),
+    ]);
+    const departmentDistribution = dept.rows.map((r) => ({ name: r.name, count: toInt(r.count) }));
+    const typeDistribution = type.rows.map((r) => ({ type: r.type, count: toInt(r.count) }));
 
-    const activeResult = await pool.query("SELECT COUNT(*) FROM assets WHERE asset_status = 'In Use'");
-    const activeAssets = parseInt(activeResult.rows[0].count, 10);
-
-    const deptResult = await pool.query(`
-      SELECT COALESCE(department, 'Chưa phân loại') AS name, COUNT(*) AS count 
-      FROM assets 
-      GROUP BY department 
-      ORDER BY count DESC
-    `);
-    const departmentDistribution = deptResult.rows.map(row => ({
-      name: row.name,
-      count: parseInt(row.count, 10)
-    }));
-
-    const statusResult = await pool.query(`
-      SELECT COALESCE(asset_status, 'In Stock') AS status, COUNT(*) AS count 
-      FROM assets 
-      GROUP BY asset_status
-    `);
-    const statusDistribution = statusResult.rows.map(row => ({
-      status: row.status,
-      count: parseInt(row.count, 10)
-    }));
-
-    const typeResult = await pool.query(`
-      SELECT COALESCE(category, 'Khác') AS type, COUNT(*) AS count 
-      FROM assets 
-      GROUP BY category
-    `);
-    const typeDistribution = typeResult.rows.map(row => ({
-      type: row.type,
-      count: parseInt(row.count, 10)
-    }));
-
-    return res.status(200).json({
-      totalAssets,
-      activeAssets,
+    res.json({
+      totalAssets: toInt(totals.rows[0].total),
+      activeAssets: toInt(totals.rows[0].active),
       departmentsCount: departmentDistribution.length,
       deviceTypesCount: typeDistribution.length,
       departmentDistribution,
-      statusDistribution,
-      typeDistribution
+      statusDistribution: status.rows.map((r) => ({ status: r.status, count: toInt(r.count) })),
+      typeDistribution,
     });
-  } catch (error) {
-    console.error('Lỗi thống kê dashboard:', error);
-    return res.status(500).json({ message: 'Lỗi server khi thống kê dashboard' });
-  }
+  } catch (err) { next(err); }
 });
 
-// Bắt mọi lỗi chưa được xử lý: ghi log chi tiết ở terminal, trả JSON để Frontend hiển thị được
-app.use((err, req, res, next) => {
-  console.error('❌ Lỗi chưa xử lý:', err);
-  res.status(err.status || 500).json({ message: 'Lỗi hệ thống, vui lòng xem log của backend.' });
-});
-
-// --- API THỐNG KÊ HRM DASHBOARD ---
-app.get('/api/v1/hrm/stats', async (req, res) => {
+app.get('/api/v1/hrm/stats', async (req, res, next) => {
   try {
-    // 1. Tổng số nhân viên
-    const totalStaffResult = await pool.query('SELECT COUNT(*) FROM staff');
-    const totalStaff = parseInt(totalStaffResult.rows[0].count, 10);
-
-    // 2. Thống kê nhân viên theo phòng ban
-    const deptResult = await pool.query(`
-      SELECT COALESCE(department, 'Chưa phân loại') AS name, COUNT(*) AS count 
-      FROM staff 
-      GROUP BY department 
-      ORDER BY count DESC
-    `);
-    const departmentDistribution = deptResult.rows.map(row => ({
-      name: row.name,
-      count: parseInt(row.count, 10)
-    }));
-
-    // 3. Thống kê theo ca làm việc (Shift)
-    const shiftResult = await pool.query(`
-      SELECT COALESCE(shift, '-- Chưa gán --') AS shift, COUNT(*) AS count 
-      FROM staff 
-      GROUP BY shift
-    `);
-    const shiftDistribution = shiftResult.rows.map(row => ({
-      shift: row.shift,
-      count: parseInt(row.count, 10)
-    }));
-
-    return res.status(200).json({
-      totalStaff,
-      forgotCheckIn: 0, // Dữ liệu giả lập hoặc kết nối bảng chấm công nếu có
-      forgotCheckOut: 0,
-      departmentDistribution,
-      shiftDistribution
-    });
-  } catch (error) {
-    console.error('Lỗi thống kê HRM dashboard:', error);
-    return res.status(500).json({ message: 'Lỗi server khi lấy thống kê nhân sự' });
-  }
-});
-
-// --- API THỐNG KÊ PRODUCTIONS DASHBOARD ---
-app.get('/api/v1/productions/stats', async (req, res) => {
-  try {
-    // 1. Tổng số Lines (lấy từ các dòng production_line trong bảng assets)
-    const lineCountResult = await pool.query(`
-      SELECT COUNT(DISTINCT production_line) AS count 
-      FROM assets 
-      WHERE production_line IS NOT NULL AND production_line != '';
-    `);
-    const totalLines = parseInt(lineCountResult.rows[0]?.count || 0, 10);
-
-    // 2. Tổng số Thiết bị
-    const totalDeviceResult = await pool.query('SELECT COUNT(*) FROM assets');
-    const totalDevices = parseInt(totalDeviceResult.rows[0]?.count || 0, 10);
-
-    // 3. Số lượng Loại Thiết Bị (Category)
-    const categoryCountResult = await pool.query(`
-      SELECT COUNT(DISTINCT category) AS count 
-      FROM assets 
-      WHERE category IS NOT NULL AND category != '';
-    `);
-    const totalCategories = parseInt(categoryCountResult.rows[0]?.count || 0, 10);
-
-    // 4. Top Lines theo số lượng thiết bị (Bar Chart)
-    const topLinesResult = await pool.query(`
-      SELECT COALESCE(production_line, 'Khác') AS line_name, COUNT(*) AS device_count
-      FROM assets
-      GROUP BY production_line
-      ORDER BY device_count DESC
-      LIMIT 10;
-    `);
-    const topLines = topLinesResult.rows.map(row => ({
-      name: row.line_name,
-      count: parseInt(row.device_count, 10)
-    }));
-
-    // 5. Cơ cấu theo loại thiết bị (Doughnut Chart)
-    const categoryDistResult = await pool.query(`
-      SELECT COALESCE(category, 'Khác') AS category_name, COUNT(*) AS count
-      FROM assets
-      GROUP BY category
-      ORDER BY count DESC;
-    `);
-    const categoryDistribution = categoryDistResult.rows.map(row => ({
-      category: row.category_name,
-      count: parseInt(row.count, 10)
-    }));
-
+    const [total, dept, shift] = await Promise.all([
+      pool.query('SELECT COUNT(*) AS count FROM staff'),
+      pool.query(`SELECT COALESCE(department, 'Chưa phân loại') AS name, COUNT(*) AS count FROM staff GROUP BY 1 ORDER BY 2 DESC`),
+      pool.query(`SELECT COALESCE(shift, '-- Chưa gán --') AS shift, COUNT(*) AS count FROM staff GROUP BY 1`),
+    ]);
     res.json({
-      totalLines: totalLines || 161,
-      totalDevices: totalDevices || 825,
-      totalCategories: totalCategories || 9,
-      topLines,
-      categoryDistribution
+      totalStaff: toInt(total.rows[0].count),
+      forgotCheckIn: 0, // TODO: tính từ attendance_logs khi có quy định ca làm
+      forgotCheckOut: 0,
+      departmentDistribution: dept.rows.map((r) => ({ name: r.name, count: toInt(r.count) })),
+      shiftDistribution: shift.rows.map((r) => ({ shift: r.shift, count: toInt(r.count) })),
     });
-  } catch (err) {
-    console.error('Lỗi API Productions Stats:', err);
-    res.status(500).json({ message: 'Lỗi server khi thống kê sản xuất' });
-  }
+  } catch (err) { next(err); }
 });
 
-// --- CÁC API ROUTE CHO QUẢN LÝ NHÂN SỰ (HRM) ---
-app.get('/api/v1/staff', staffController.getStaffList);
-app.post('/api/v1/staff', staffController.createStaff);
-app.put('/api/v1/staff/:id', staffController.updateStaff);
-app.delete('/api/v1/staff/:id', staffController.deleteStaff);
+app.get('/api/v1/productions/stats', async (req, res, next) => {
+  try {
+    const [totals, topLines, categories] = await Promise.all([
+      pool.query(`
+        SELECT COUNT(*) AS devices,
+               COUNT(DISTINCT NULLIF(production_line, '')) AS lines,
+               COUNT(DISTINCT NULLIF(category, '')) AS categories
+          FROM assets`),
+      pool.query(`
+        SELECT COALESCE(NULLIF(production_line, ''), 'Khác') AS name, COUNT(*) AS count
+          FROM assets GROUP BY 1 ORDER BY 2 DESC LIMIT 10`),
+      pool.query(`
+        SELECT COALESCE(NULLIF(category, ''), 'Khác') AS category, COUNT(*) AS count
+          FROM assets GROUP BY 1 ORDER BY 2 DESC`),
+    ]);
+    const t = totals.rows[0];
+    // Trả số thật (kể cả 0); trước đây DB trống sẽ hiện số giả 161 / 825 / 9.
+    res.json({
+      totalLines: toInt(t.lines),
+      totalDevices: toInt(t.devices),
+      totalCategories: toInt(t.categories),
+      topLines: topLines.rows.map((r) => ({ name: r.name, count: toInt(r.count) })),
+      categoryDistribution: categories.rows.map((r) => ({ category: r.category, count: toInt(r.count) })),
+    });
+  } catch (err) { next(err); }
+});
 
-// --- CÁC API ROUTE CHO QUẢN LÝ NGƯỜI DÙNG (USER MANAGEMENT) ---
+// ============================================================ NHÂN SỰ (HRM)
+app.get('/api/v1/staff', staffController.getStaffList);
+app.post('/api/v1/staff', requireEdit('HRM'), staffController.createStaff);
+app.put('/api/v1/staff/:id', requireEdit('HRM'), staffController.updateStaff);
+app.delete('/api/v1/staff/:id', requireEdit('HRM'), staffController.deleteStaff);
+
+// ============================================================ NGƯỜI DÙNG (chỉ ADMIN)
 app.get('/api/v1/users', requireAdmin, userController.getUsers);
 app.post('/api/v1/users', requireAdmin, userController.createUser);
 app.put('/api/v1/users/:id', requireAdmin, userController.updateUser);
 app.delete('/api/v1/users/:id', requireAdmin, userController.deleteUser);
 
-// --- TRANG CÁ NHÂN ---
-initPersonalTables();
+// ============================================================ TRANG CÁ NHÂN
 app.get('/api/v1/personal/me', personalController.getMe);
 app.get('/api/v1/personal/assets', personalController.getMyAssets);
 app.get('/api/v1/personal/attendance', personalController.getAttendance);
@@ -632,7 +504,7 @@ app.post('/api/v1/personal/shift-changes', personalController.createShiftChange)
 app.get('/api/v1/personal/meal-orders', personalController.getMealOrders);
 app.post('/api/v1/personal/meal-orders', personalController.createMealOrder);
 
-// --- CHẤM CÔNG BẰNG VÂN TAY (WebAuthn) ---
+// ============================================================ CHẤM CÔNG VÂN TAY (WebAuthn)
 app.get('/api/v1/attendance/status', attendanceController.getStatus);
 app.post('/api/v1/attendance/passkey/register/options', attendanceController.registerOptions);
 app.post('/api/v1/attendance/passkey/register/verify', attendanceController.registerVerify);
@@ -640,18 +512,64 @@ app.post('/api/v1/attendance/punch/options', attendanceController.punchOptions);
 app.post('/api/v1/attendance/punch/verify', attendanceController.punchVerify);
 app.delete('/api/v1/attendance/passkeys/:username', requireAdmin, attendanceController.resetPasskeys);
 
-// --- PHỤC VỤ GIAO DIỆN ĐÃ BUILD (npm run build) CÙNG MỘT ĐỊA CHỈ VỚI API ---
-// Nhờ vậy chỉ cần mở 1 cổng ra internet và điện thoại dùng chung 1 địa chỉ HTTPS (cần cho vân tay).
+// API không tồn tại -> JSON 404 (không rơi xuống trang HTML của SPA)
+app.use('/api', (req, res) => res.status(404).json({ message: 'API không tồn tại.' }));
+
+// ============================================================ GIAO DIỆN ĐÃ BUILD
+// Phục vụ frontend (npm run build) cùng địa chỉ với API: chỉ cần mở 1 cổng HTTPS (cần cho vân tay).
 const FRONTEND_DIST = path.join(__dirname, '..', 'xppower_frontend', 'dist');
 if (fs.existsSync(path.join(FRONTEND_DIST, 'index.html'))) {
   app.use(express.static(FRONTEND_DIST));
   app.use((req, res, next) => {
-    if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) return next();
+    if (req.method !== 'GET' || req.path.startsWith('/uploads/')) return next();
     res.sendFile(path.join(FRONTEND_DIST, 'index.html'));
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`🚀 Backend server & PostgreSQL đang chạy tại: http://localhost:${PORT}`);
-  console.log(`🖼️  Hỗ trợ upload hình ảnh - thư mục lưu: ${UPLOAD_DIR}`);
+// ⚠️ Error handler PHẢI đứng sau mọi route. Trước đây nó nằm giữa file nên lỗi của
+// HRM / staff / users / personal / attendance không được bắt và trả về trang HTML mặc định.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ message: 'Dữ liệu JSON không hợp lệ.' });
+  if (err.type === 'entity.too.large') return res.status(413).json({ message: 'Dữ liệu gửi lên quá lớn.' });
+  console.error(`❌ Lỗi chưa xử lý [${req.method} ${req.originalUrl}]:`, err);
+  if (res.headersSent) return;
+  res.status(err.status || 500).json({ message: 'Lỗi hệ thống, vui lòng xem log của backend.' });
 });
+
+// ============================================================ KHỞI ĐỘNG
+// Tạo bảng TUẦN TỰ rồi mới mở cổng: không còn cảnh request đến khi bảng chưa có,
+// và bảng có khóa ngoại tới users luôn được tạo sau users.
+async function initAll() {
+  await pool.query('SELECT 1');
+  console.log('✅ Đã kết nối thành công với PostgreSQL!');
+  await initDatabase();
+  await initCanteenDatabase();
+  await initPersonalTables();
+}
+
+async function start() {
+  try {
+    await initAll();
+  } catch (err) {
+    console.error('❌ Khởi tạo database thất bại, dừng server:', err);
+    process.exit(1);
+  }
+
+  const server = app.listen(PORT, () => {
+    console.log(`🚀 Backend server đang chạy tại: http://localhost:${PORT}`);
+    console.log(`🖼️  Thư mục lưu ảnh: ${UPLOAD_DIR}`);
+  });
+
+  const shutdown = (signal) => {
+    console.log(`\n${signal}: đang tắt server...`);
+    server.close(() => pool.end().finally(() => process.exit(0)));
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+if (require.main === module) start();
+
+module.exports = { app, start, initAll };

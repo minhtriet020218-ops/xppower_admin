@@ -2,21 +2,9 @@
 // Tạo các bảng cho Trang cá nhân + chấm công vân tay (chạy lại nhiều lần vẫn an toàn).
 const pool = require('./db');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// server.js gọi initDatabase() mà không await, nên chờ bảng users có rồi mới tạo bảng có khóa ngoại.
-async function waitForUsersTable() {
-  for (let i = 0; i < 20; i++) {
-    const r = await pool.query("SELECT to_regclass('public.users') AS t");
-    if (r.rows[0].t) return;
-    await sleep(500);
-  }
-  throw new Error('Bảng users chưa tồn tại');
-}
-
+// server.js gọi hàm này SAU khi đã tạo bảng users (khởi động tuần tự), nên không cần chờ/poll nữa.
 async function initPersonalTables() {
   try {
-    await waitForUsersTable();
     await pool.query(`
       CREATE TABLE IF NOT EXISTS passkey_credentials (
         id SERIAL PRIMARY KEY,
@@ -80,10 +68,12 @@ async function initPersonalTables() {
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         UNIQUE (username, meal_date)
       );
+      CREATE INDEX IF NOT EXISTS idx_leave_user_range ON leave_requests(username, from_date, to_date);
     `);
     console.log('🌱 Đã khởi tạo bảng Trang cá nhân & chấm công vân tay!');
   } catch (err) {
     console.error('❌ Lỗi khởi tạo bảng Trang cá nhân:', err);
+    throw err; // để server.js biết khởi tạo thất bại, không chạy tiếp với DB thiếu bảng
   }
 }
 
