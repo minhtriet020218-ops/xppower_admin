@@ -1,0 +1,26 @@
+# Thư viện cài bằng npm
+node_modules/
+
+# Biến môi trường thật (chứa mật khẩu DB, JWT_SECRET) — KHÔNG đưa lên git.
+# File mẫu .env.example vẫn được commit.
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Bản build & cache
+xppower_frontend/dist/
+xppower_frontend/.vite/
+*.tsbuildinfo
+
+# Ảnh tài sản người dùng upload
+xppower_backend/uploads/
+
+# Log / hệ điều hành / IDE
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

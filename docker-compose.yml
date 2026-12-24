@@ -1,0 +1,19 @@
+# Tuỳ chọn: chạy PostgreSQL bằng Docker cho môi trường dev (không cần cài PostgreSQL vào máy).
+#   docker compose up -d db
+# Mật khẩu lấy từ biến môi trường PGPASSWORD nếu có, mặc định "123" (khớp xppower_backend/.env.example).
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PGUSER:-postgres}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-123}
+      POSTGRES_DB: ${PGDATABASE:-xppower_db}
+      TZ: Asia/Ho_Chi_Minh
+    ports:
+      - "${PGPORT:-5432}:5432"
+    volumes:
+      - xppower_pgdata:/var/lib/postgresql/data
+
+volumes:
+  xppower_pgdata:
