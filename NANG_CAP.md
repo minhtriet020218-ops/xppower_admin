@@ -67,7 +67,7 @@ Mọi chức năng cũ được giữ nguyên (giao diện, bố cục, API cũ,
 - 📜 **Lịch sử hệ thống** (audit log): lọc theo đối tượng, hành động, từ khoá; xuất CSV.
 - Edit user: **đặt lại mật khẩu**, **xoá vân tay**, xem lần đăng nhập gần nhất; lọc theo trạng thái.
 - 🔑 **Đổi mật khẩu** cho mọi người (menu avatar). Đổi xong, các thiết bị khác bị đăng xuất.
-- Phân quyền theo vai trò: mọi tài khoản thấy đủ các tab. **USER chỉ được sửa Trang cá nhân** (dữ liệu của chính mình), các trang khác chỉ xem. **ADMIN toàn quyền**. Áp ở cả API lẫn giao diện (xem README mục 5).
+- Phân quyền: **ADMIN toàn quyền**. **USER mới tạo mặc định chỉ vào được Trang cá nhân**; admin cấp thêm tab nào (View only / View + Edit) thì USER mới thấy tab đó, tab "Không được phép" bị ẩn và API trả 403. Ngoài Trang cá nhân, USER chỉ xem, không sửa. Áp ở cả API lẫn giao diện (xem README mục 5).
 - Nút Back/Forward của trình duyệt chuyển tab (URL dạng `#assets`).
 
 ## 3. Cấu trúc code mới (backend)

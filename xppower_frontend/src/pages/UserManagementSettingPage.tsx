@@ -6,7 +6,7 @@ import { SessionStore } from '../services/SessionStore';
 import { Pagination } from '../components/common/Pagination';
 import { AuditLogPanel } from '../components/settings/AuditLogPanel';
 import { usePagination } from '../hooks/usePagination';
-import { DEFAULT_PERMISSIONS, isAdmin as isSessionAdmin, mergePermissions } from '../utils/permissions';
+import { DEFAULT_PERMISSIONS, isAdmin as isSessionAdmin, mergePermissions, PERMISSION_TABS } from '../utils/permissions';
 import { formatDateTime } from '../utils/personalDate';
 import { toast } from '../utils/toast';
 import type { PageProps } from '../types/navigation';
@@ -14,6 +14,16 @@ import type { PageProps } from '../types/navigation';
 type UserManagementSettingPageProps = PageProps;
 const MIN_PASSWORD = 6;
 const clonePermissions = (list: TabPermission[]) => list.map((p) => ({ ...p }));
+
+/** Giải thích ý nghĩa ma trận quyền (dùng ở form tạo mới và hộp thoại sửa) */
+const PermissionMatrixNote = () => (
+  <div className="small text-muted mb-2">
+    ℹ️ Tài khoản mới mặc định chỉ vào được <b>Trang cá nhân</b>.
+    {' '}<b>Không được phép</b>: USER không thấy tab đó.
+    {' '}<b>View only</b> / <b>View + Edit</b>: USER xem được tab đó, nhưng chỉ ADMIN được thêm / sửa / xoá (USER chỉ sửa Trang cá nhân của mình).
+    {' '}Tick <b>Admin</b> thì có toàn quyền, không cần ma trận.
+  </div>
+);
 
 type SettingTabType = 'users' | 'branches' | 'history' | 'general' | 'security';
 
@@ -33,7 +43,8 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
 
   // State danh sách users từ Database
   const [users, setUsers] = useState<UserDTO[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  // USER (có quyền xem Cài đặt) không gọi API danh sách user — chỉ ADMIN được xem
+  const [isLoading, setIsLoading] = useState<boolean>(() => isSessionAdmin());
   const [searchKeyword, setSearchKeyword] = useState('');
 
   // --- 🛠️ STATE QUẢN LÝ MODAL EDIT USER ---
@@ -49,11 +60,12 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
     newPassword: '',
   });
   const [editPermissions, setEditPermissions] = useState<TabPermission[]>(() => clonePermissions(DEFAULT_PERMISSIONS));
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(() => (isSessionAdmin() ? null : 'chỉ tài khoản ADMIN mới xem được danh sách người dùng.'));
   const [statusFilter, setStatusFilter] = useState<'' | UserDTO['status'] | 'ADMIN'>('');
   const me = SessionStore.get()?.username;
 
   const fetchUsers = async () => {
+    if (!isSessionAdmin()) return;
     setIsLoading(true);
     try {
       setUsers(await UserService.getUsers());
@@ -67,6 +79,7 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
 
   // Tải danh sách user từ Backend PostgreSQL khi vào trang
   useEffect(() => {
+    if (!isSessionAdmin()) return;
     let alive = true;
     UserService.getUsers()
       .then((data) => { if (alive) { setUsers(data); setLoadError(null); } })
@@ -359,7 +372,7 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
 
                 <div className="mb-4">
                   <h6 className="fw-bold text-secondary mb-3">Phân quyền theo tab</h6>
-                  <div className="small text-muted mb-2">ℹ️ Theo quy định hiện tại: <b>USER</b> chỉ chỉnh sửa được Trang cá nhân, các trang khác chỉ xem; <b>ADMIN</b> toàn quyền. Ma trận dưới đây vẫn được lưu lại nhưng chưa dùng để cấp quyền sửa.</div>
+                  <PermissionMatrixNote />
 
                   <div className="card border p-3 rounded-3 bg-light">
                     <span className="fw-bold small text-muted mb-3 d-block">Ma trận phân quyền chi tiết</span>
@@ -383,7 +396,8 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
                                     'bg-danger-subtle text-danger border-danger'
                                   }`}
                                   value={item.permission}
-                                  disabled={isAdmin}
+                                  disabled={isAdmin || item.tabName === PERMISSION_TABS.PERSONAL}
+                                  title={item.tabName === PERMISSION_TABS.PERSONAL ? 'Trang cá nhân luôn được mở cho mọi tài khoản' : undefined}
                                   onChange={(e) => handlePermissionChange(idx, e.target.value as TabPermission['permission'])}
                                 >
                                   <option value="View + Edit">View + Edit</option>
@@ -544,7 +558,9 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
             </div>
           )}
 
-          {activeTab === 'history' && <AuditLogPanel />}
+          {activeTab === 'history' && (isSessionAdmin()
+            ? <AuditLogPanel />
+            : <div className="alert alert-secondary small">Lịch sử hệ thống chỉ tài khoản ADMIN mới xem được.</div>)}
         </main>
       </div>
 
@@ -642,7 +658,7 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
 
                 <div className="card border-0 shadow-sm p-4 rounded-4 bg-white mb-3">
                   <h6 className="fw-bold text-secondary mb-3">Ma trận phân quyền chi tiết theo tab</h6>
-                  <div className="small text-muted mb-2">ℹ️ Theo quy định hiện tại: <b>USER</b> chỉ chỉnh sửa được Trang cá nhân, các trang khác chỉ xem; <b>ADMIN</b> toàn quyền. Ma trận dưới đây vẫn được lưu lại nhưng chưa dùng để cấp quyền sửa.</div>
+                  <PermissionMatrixNote />
 
                   <div className="table-responsive rounded-3 border">
                     <table className="table table-hover align-middle mb-0">
@@ -660,7 +676,8 @@ export const UserManagementSettingPage: React.FC<UserManagementSettingPageProps>
                               <select 
                                 className="form-select form-select-sm d-inline-block w-auto fw-bold text-center"
                                 value={item.permission}
-                                disabled={editForm.isAdmin}
+                                disabled={editForm.isAdmin || item.tabName === PERMISSION_TABS.PERSONAL}
+                                title={item.tabName === PERMISSION_TABS.PERSONAL ? 'Trang cá nhân luôn được mở cho mọi tài khoản' : undefined}
                                 onChange={(e) => handlePermissionChange(idx, e.target.value as TabPermission['permission'], true)}
                               >
                                 <option value="View + Edit">View + Edit</option>

@@ -8,8 +8,10 @@
     "dev": "node --watch server.js",
     "init-env": "node scripts/init-env.js",
     "seed": "node seedUsers.js",
+    "seed:data": "node scripts/seed-data.js",
+    "sql": "node scripts/sql.js",
     "test": "node --test",
-    "check": "node -e \"for (const f of require('fs').readdirSync('.').filter((f) => f.endsWith('.js'))) require('child_process').execFileSync(process.execPath, ['--check', f], { stdio: 'inherit' })\" && node --check scripts/init-env.js"
+    "check": "node -e \"for (const f of require('fs').readdirSync('.').filter((f) => f.endsWith('.js'))) require('child_process').execFileSync(process.execPath, ['--check', f], { stdio: 'inherit' })\" && node --check scripts/init-env.js && node --check scripts/sql.js && node --check scripts/seed-data.js"
   },
   "keywords": [],
   "author": "",

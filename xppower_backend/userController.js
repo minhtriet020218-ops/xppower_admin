@@ -1,7 +1,7 @@
 // xppower_backend/userController.js
 // Mọi route ở đây đã qua requireAuth + requireAdmin (xem server.js).
 const pool = require('./db');
-const { hashPassword, PERMISSION } = require('./authToken');
+const { hashPassword, normalizePermissions } = require('./authToken');
 const { config } = require('./config');
 const { logAudit } = require('./audit');
 
@@ -9,7 +9,6 @@ const ROLES = ['ADMIN', 'USER'];
 const STATUSES = ['Hoạt động', 'Đã khóa'];
 const MIN_PASSWORD = config.auth.minPasswordLength;
 const USER_COLS = 'id, username, full_name, email, department, role, status, permissions, last_login_at, created_at';
-const PERMISSION_VALUES = Object.values(PERMISSION);
 
 const mapUser = (row) => ({
   id: String(row.id),
@@ -19,15 +18,13 @@ const mapUser = (row) => ({
   department: row.department,
   role: row.role,
   status: row.status,
-  permissions: row.permissions || [],
+  permissions: normalizePermissions(row.permissions),
   lastLoginAt: row.last_login_at ? new Date(row.last_login_at).toISOString() : null,
   createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
 });
 
-/** Chỉ giữ các mục quyền hợp lệ { tabName, permission } */
-const cleanPermissions = (list) => list
-  .filter((p) => p && typeof p.tabName === 'string' && PERMISSION_VALUES.includes(p.permission))
-  .map((p) => ({ tabName: p.tabName.slice(0, 50), permission: p.permission }));
+/** Lưu đủ mọi tab: không gửi / tab thiếu = "Không được phép", Trang cá nhân luôn "View + Edit" */
+const cleanPermissions = (list) => normalizePermissions(list);
 
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
 const isId = (v) => /^\d+$/.test(String(v));

@@ -96,3 +96,8 @@ button:disabled,
   *, *::before, *::after { transition: none !important; animation: none !important; }
   button:hover:not(:disabled), .btn:hover:not(:disabled), .rounded-circle:hover { transform: none; }
 }
+
+/* Edge tự thêm 1 nút con mắt vào ô mật khẩu -> ẩn đi vì đã có nút riêng */
+input[aria-label="Mật khẩu"]::-ms-reveal {
+  display: none;
+}

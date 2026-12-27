@@ -1,8 +1,10 @@
-// xppower_backend/seedUsers.js — chạy: npm run seed (sau khi server đã chạy ít nhất 1 lần để tạo bảng)
+// xppower_backend/seedUsers.js — chạy: npm run seed (tự tạo bảng nếu chưa có, chạy trước hay sau server đều được)
 // Mật khẩu được băm scrypt trước khi lưu. Đổi mật khẩu mẫu bằng SEED_PASSWORD trong file .env.
 const pool = require('./db');
 const { config } = require('./config');
 const { hashPassword } = require('./authToken');
+const { initCoreTables, initCanteenTables } = require('./schema');
+const { initPersonalTables } = require('./personalDb');
 
 const SEED_PASSWORD = config.seed.password;
 const SEED_ADMINS = config.seed.admins; // số user VNxxxxxxx được cấp ADMIN để test
@@ -14,6 +16,11 @@ const INSERT_SQL = `
 
 async function seedUsers() {
   try {
+    // Cùng thứ tự với server.js; bảng đã có thì giữ nguyên
+    await initCoreTables();
+    await initCanteenTables();
+    await initPersonalTables();
+
     console.log('🔄 Đang tạo dữ liệu mẫu user dạng VNxxxxxxx...');
     const hash = await hashPassword(SEED_PASSWORD); // dùng chung 1 hash cho dữ liệu test
 

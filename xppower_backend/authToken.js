@@ -120,32 +120,50 @@ const unauthorized = (res) =>
 
 const forbidden = (res) => res.status(403).json({ message: 'Bạn không có quyền thực hiện thao tác này.' });
 
+// ---------------------------------------------------------------- Phân quyền theo tab
+const PERMISSION_VALUES = Object.values(PERMISSION);
+
 /**
- * Quyền SỬA: chỉ ADMIN. USER chỉ được xem các trang, riêng Trang cá nhân (chấm công, nghỉ phép,
- * đổi ca, đặt cơm, đổi mật khẩu) dùng route /personal, /attendance riêng nên không bị chặn ở đây.
- * (Ma trận quyền trong Cài đặt vẫn được lưu nhưng không cấp quyền sửa cho USER.)
+ * Chuẩn hoá ma trận quyền của 1 tài khoản: đủ mọi tab, tab thiếu / giá trị lạ = "Không được phép".
+ * Trang cá nhân luôn "View + Edit" (ai cũng chấm công, xin nghỉ, đặt cơm cho chính mình).
+ * => Tài khoản USER mới tạo mặc định chỉ vào được Trang cá nhân, admin mở thêm tab nào thì mới thấy tab đó.
+ */
+function normalizePermissions(list) {
+  const saved = Array.isArray(list) ? list : [];
+  return Object.values(TABS).map((tabName) => {
+    if (tabName === TABS.PERSONAL) return { tabName, permission: PERMISSION.EDIT };
+    const p = saved.find((x) => x && x.tabName === tabName);
+    return { tabName, permission: PERMISSION_VALUES.includes(p?.permission) ? p.permission : PERMISSION.NONE };
+  });
+}
+
+const permissionOf = (user, tabName) =>
+  normalizePermissions(user?.permissions).find((p) => p.tabName === tabName)?.permission ?? PERMISSION.NONE;
+
+/**
+ * Xem: ADMIN xem mọi tab. USER xem tab nào có quyền "View only" hoặc "View + Edit";
+ * tab "Không được phép" bị ẩn và API trả 403. Trang cá nhân luôn mở.
+ */
+const canView = (user, tabName) => !!user && (user.role === 'ADMIN' || permissionOf(user, tabName) !== PERMISSION.NONE);
+
+/**
+ * Sửa: chỉ ADMIN. USER chỉ sửa Trang cá nhân (route /personal, /attendance không dùng requireEdit),
+ * ở các trang khác "View + Edit" cũng chỉ được xem.
  */
 // eslint-disable-next-line no-unused-vars
 const canEdit = (user, tabName) => user?.role === 'ADMIN';
-
-/**
- * Xem dữ liệu: như bản gốc, mọi tài khoản đã đăng nhập đều được xem mọi tab.
- * Ma trận quyền chỉ quyết định việc SỬA ("View + Edit"); "View only" và "Không được phép" đều = chỉ xem.
- */
-// eslint-disable-next-line no-unused-vars
-const canView = (user, tabName) => !!user;
 
 function requireAdmin(req, res, next) {
   if (!req.user || req.user.role !== 'ADMIN') return forbidden(res);
   next();
 }
 
-/** Chỉ cho phép ghi dữ liệu khi tab tương ứng có quyền "View + Edit" (ADMIN luôn được phép). */
+/** Chặn ghi dữ liệu ở các trang (trừ Trang cá nhân): chỉ ADMIN. */
 function requireEdit(tabName) {
   return (req, res, next) => (canEdit(req.user, tabName) ? next() : forbidden(res));
 }
 
-/** Cho phép xem khi ÍT NHẤT một trong các tab không bị đặt "Không được phép". */
+/** Cho phép xem khi ÍT NHẤT một trong các tab không bị đặt "Không được phép" (ADMIN luôn được). */
 function requireView(...tabNames) {
   return (req, res, next) => (tabNames.some((t) => canView(req.user, t)) ? next() : forbidden(res));
 }
@@ -186,5 +204,6 @@ function safeEqual(a, b) {
 module.exports = {
   TABS, PERMISSION,
   signToken, verifyToken, requireAuth, requireAdmin, requireEdit, requireView, canEdit, canView,
+  normalizePermissions,
   createLimiter, safeEqual, hashPassword, verifyPassword, isHashed,
 };

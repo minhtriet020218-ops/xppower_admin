@@ -41,8 +41,8 @@ npm run setup
 npm run dev
 #    -> mở http://localhost:5173
 
-# 5) (tuỳ chọn) tạo tài khoản mẫu admin / 123456 + 20 user VNxxxxxxx
-npm run seed
+# 5) Database mới chưa có tài khoản nào: nạp admin / 123456 + 50 nhân viên + 200 tài sản
+npm run seed:data
 ```
 
 > Không có `npm` ở thư mục gốc? Vẫn chạy riêng được như trước:
@@ -109,16 +109,27 @@ Admin có thể xoá vân tay của 1 người tại **Cài đặt → Edit user
 
 | | ADMIN | USER |
 |---|---|---|
-| Xem mọi tab (Trang chủ, Tài sản, Bộ phận HRM / Canteen / Productions, Cài đặt) | ✅ | ✅ chỉ xem |
+| **Trang cá nhân**: chấm công vân tay, xin nghỉ, đổi ca, đặt / huỷ cơm, đổi mật khẩu | ✅ | ✅ luôn có (dữ liệu của chính mình) |
+| Xem Trang chủ, Tài sản, Bộ phận HRM / Canteen / Productions, Cài đặt | ✅ | Chỉ những tab admin cấp trong ma trận quyền |
 | Thêm / sửa / xoá tài sản, bàn giao, thu hồi, import | ✅ | ❌ |
 | HRM: nhân sự, duyệt nghỉ phép / đổi ca, chấm công bổ sung | ✅ | ❌ |
 | Canteen: món, menu, hạn chót, cơm khách, quét QR phát cơm | ✅ | ❌ |
 | Quản lý người dùng, Lịch sử hệ thống | ✅ | ❌ |
-| **Trang cá nhân**: chấm công vân tay, xin nghỉ, đổi ca, đặt / huỷ cơm, đổi mật khẩu | ✅ | ✅ (dữ liệu của chính mình) |
 
-- USER vẫn dùng được các thao tác **chỉ đọc**: tìm kiếm, lọc, History, in mã QR, xuất CSV / PDF, báo cáo.
-- Quy tắc được áp ở **cả backend** (API trả 403) lẫn giao diện (nút sửa bị khoá, có thông báo "Chế độ chỉ xem").
-- Ma trận phân quyền trong Cài đặt vẫn được lưu nhưng **không** cấp quyền sửa cho USER. Muốn ai sửa được, tick **Quyền Admin** cho tài khoản đó.
+**Ma trận quyền** (Cài đặt → tạo user / Edit), áp cho tài khoản USER:
+
+| Giá trị | Ý nghĩa |
+|---|---|
+| Không được phép | Tab bị ẩn khỏi menu, API trả 403 |
+| View only | Xem được tab đó, nút thêm / sửa / xoá bị khoá |
+| View + Edit | Như View only (ở các trang ngoài Trang cá nhân, chỉ ADMIN được sửa) |
+
+- **Tài khoản USER mới tạo mặc định chỉ vào được Trang cá nhân.** Admin đổi tab nào sang View only / View + Edit thì USER mới thấy tab đó. Dòng Trang cá nhân luôn là View + Edit, không đổi được.
+- Tick **Admin** thì có toàn quyền, ma trận không còn tác dụng.
+- Admin đổi quyền thì có hiệu lực ngay ở API; người dùng tải lại trang là menu cập nhật.
+- Tài khoản tạo từ bản cũ giữ nguyên ma trận đã lưu; tài khoản mẫu (`npm run seed`) chỉ có Trang cá nhân.
+- USER được xem tab nào thì dùng được các thao tác **chỉ đọc** ở tab đó: tìm kiếm, lọc, History, in mã QR, xuất CSV / PDF, báo cáo.
+- Quy tắc được áp ở **cả backend** (API trả 403) lẫn giao diện (ẩn tab, khoá nút sửa, thông báo "Chế độ chỉ xem").
 - Khoá tài khoản, đổi hoặc đặt lại mật khẩu thì các phiên đang đăng nhập **hết hiệu lực ngay**.
 
 ---
@@ -133,6 +144,31 @@ Admin có thể xoá vân tay của 1 người tại **Cài đặt → Edit user
 | `npm run seed` | Tạo tài khoản mẫu |
 | `npm test` | Unit test backend (không cần DB) |
 | `npm run check` | Kiểm tra cú pháp backend + eslint + TypeScript frontend |
+
+### Nạp dữ liệu 50 nhân viên + 200 tài sản
+
+```bash
+npm run seed:data                      # hoặc: node xppower_backend/scripts/seed-data.js
+npm run seed:data -- --keep-samples    # giữ lại dữ liệu mẫu cũ, chỉ thêm mới
+```
+
+- Nhân viên có phòng ban, chức vụ, ca, ngày vào làm; mỗi người có 1 tài khoản USER (tên đăng nhập = mã nhân viên, mật khẩu = `SEED_PASSWORD`). Tên người, serial, MAC đều là hư cấu.
+- **Xoá dữ liệu mẫu tự sinh của bản cũ**: 150 nhân viên `employee...@xppower.com`, tài khoản "Nhân Viên Test ...", 3 tài sản ASSET-1215/1216/1217. Dữ liệu tự nhập, và tài khoản mẫu đã có chấm công / đơn từ / đặt cơm / vân tay, được giữ lại.
+- Chạy lại không bị trùng và không ghi đè. Lỗi giữa chừng thì database giữ nguyên.
+- `npm run seed` (20 tài khoản "Nhân Viên Test") vẫn còn, chỉ dùng khi cần tài khoản để test.
+
+### Chạy SQL không cần pgAdmin
+
+Ở thư mục gốc hoặc trong `xppower_backend` (tự dùng database trong `xppower_backend/.env`):
+
+```bash
+npm run sql -- "SELECT id, username, role, status FROM users"
+npm run sql -- "UPDATE users SET password_hash = 'MatKhauMoi123', token_version = token_version + 1 WHERE username = 'admin'"
+npm run sql -- -f duong/dan/file.sql
+```
+
+- UPDATE / DELETE thiếu `WHERE` bị chặn để tránh sửa cả bảng; chắc chắn thì thêm `--yes`.
+- Trên PowerShell nếu `--` bị nuốt, gọi thẳng: `node scripts/sql.js "SELECT ..."`.
 
 ---
 

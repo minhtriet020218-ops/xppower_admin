@@ -2,6 +2,7 @@
 // API Trang cá nhân: hồ sơ, thiết bị, lịch chấm công, xin nghỉ, đổi ca, đặt cơm. Mọi route đã qua requireAuth (req.user).
 const pool = require('./db');
 const { mapAssetRow } = require('./assetMapper');
+const { normalizePermissions } = require('./authToken');
 const { TZ, todayKey, isDateKey, isMonthKey, dayDiff } = require('./timeUtils');
 const { loadDeadlines, checkDeadline } = require('./mealRules');
 const {
@@ -51,7 +52,7 @@ exports.getMe = async (req, res) => {
       shift: r.shift || '-',
       role: r.role,
       isStaff: !!r.staff_code,
-      permissions: Array.isArray(r.permissions) ? r.permissions : [],
+      permissions: normalizePermissions(r.permissions),
     });
   } catch (err) {
     console.error('Lỗi lấy hồ sơ cá nhân:', err);

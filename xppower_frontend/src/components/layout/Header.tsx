@@ -3,8 +3,14 @@ import type { AppTab } from '../../types/navigation';
 import { SessionStore } from '../../services/SessionStore';
 import { AxiosClient } from '../../services/api/AxiosClient';
 import { API_ENDPOINTS } from '../../services/api/Endpoints';
+import { HrmService } from '../../services/HrmService';
+import { PersonalService } from '../../services/PersonalService';
+import type { RequestStatus } from '../../dtos/PersonalDTO';
+import { useApi } from '../../hooks/useApi';
 import { canEdit, canOpenTab, PERMISSION_TABS } from '../../utils/permissions';
+import { formatDateTime, formatDateVN } from '../../utils/personalDate';
 import { ChangePasswordModal } from '../common/ChangePasswordModal';
+import { StatusBadge } from '../personal/StatusBadge';
 
 interface HeaderProps {
   username?: string;
@@ -21,6 +27,74 @@ const NAV: { tab: AppTab; label: string }[] = [
   { tab: 'settings', label: '⚙️ Cài Đặt' },
 ];
 
+type RequestKind = 'leave' | 'shift';
+interface BellItem { key: string; kind: RequestKind; title: string; detail: string; note?: string | null; status: RequestStatus; createdAt: string }
+
+const BELL_LIMIT = 8;
+const dateRange = (from: string, to: string) => (from === to ? formatDateVN(from) : `${formatDateVN(from)} - ${formatDateVN(to)}`);
+
+/** ADMIN: mọi đơn đang chờ duyệt. USER: các đơn của chính mình kèm kết quả duyệt. Mới nhất ở trên. */
+async function loadBellItems(canApprove: boolean): Promise<BellItem[]> {
+  const pendingOnly = { status: 'Chờ duyệt' };
+  const [leaves, shifts] = canApprove
+    ? await Promise.all([HrmService.getLeaveRequests(pendingOnly), HrmService.getShiftChanges(pendingOnly)])
+    : await Promise.all([PersonalService.getLeaveRequests(), PersonalService.getShiftChanges()]);
+  const who = (r: object) => (canApprove && 'fullName' in r ? `${String(r.fullName)}: ` : '');
+  return [
+    ...leaves.map((r): BellItem => ({
+      key: `leave-${r.id}`, kind: 'leave', title: `${who(r)}${r.leaveType}`, detail: `${dateRange(r.fromDate, r.toDate)} · ${r.duration}`,
+      note: r.reviewNote, status: r.status, createdAt: r.createdAt,
+    })),
+    ...shifts.map((r): BellItem => ({
+      key: `shift-${r.id}`, kind: 'shift', title: `${who(r)}Đổi ca`, detail: `${r.currentShift} → ${r.desiredShift}`,
+      note: r.reviewNote, status: r.status, createdAt: r.createdAt,
+    })),
+  ].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/** Khung mở ra khi bấm chuông (chỉ gọi API lúc mở) */
+const BellPanel: React.FC<{ canApprove: boolean; onOpen: (kind: RequestKind) => void }> = ({ canApprove, onOpen }) => {
+  const { data, error, loading, reload } = useApi(() => loadBellItems(canApprove), [canApprove]);
+  const items = data ?? [];
+  return (
+    <div className="bg-white shadow rounded-3 border position-absolute" role="dialog" aria-label="Thông báo" style={{ width: 'min(360px, calc(100vw - 32px))', right: 0, top: '100%', marginTop: 8, zIndex: 1050 }}>
+      <div className="fw-bold px-3 py-2 border-bottom">{canApprove ? 'Đơn đang chờ duyệt' : 'Đơn của tôi'}{canApprove && items.length > 0 ? ` (${items.length})` : ''}</div>
+      <div style={{ maxHeight: 380, overflowY: 'auto' }}>
+        {loading && !data && <div className="text-muted small px-3 py-4 text-center">Đang tải...</div>}
+        {error && (
+          <div className="small px-3 py-3 text-danger">
+            {error} <button type="button" className="btn btn-link btn-sm p-0 align-baseline" onClick={reload}>Thử lại</button>
+          </div>
+        )}
+        {data && !error && items.length === 0 && (
+          <div className="text-muted small px-3 py-4 text-center">{canApprove ? 'Không có đơn nào đang chờ duyệt.' : 'Bạn chưa gửi đơn nghỉ phép hay đổi ca nào.'}</div>
+        )}
+        {items.slice(0, BELL_LIMIT).map((it) => (
+          <button key={it.key} type="button" className="dropdown-item px-3 py-2 border-bottom text-wrap" onClick={() => onOpen(it.kind)}>
+            <span className="d-flex justify-content-between align-items-start gap-2">
+              <span className="fw-bold small">{it.kind === 'leave' ? '📅' : '🔄'} {it.title}</span>
+              {!canApprove && <StatusBadge status={it.status} />}
+            </span>
+            <span className="d-block small">{it.detail}</span>
+            {!canApprove && it.note && <span className="d-block small text-secondary">Ghi chú: {it.note}</span>}
+            <span className="d-block text-muted" style={{ fontSize: 11 }}>Gửi lúc {formatDateTime(it.createdAt)}</span>
+          </button>
+        ))}
+      </div>
+      <div className="d-flex border-top">
+        {canApprove ? (
+          <>
+            <button type="button" className="btn btn-sm btn-link flex-fill text-decoration-none fw-bold" onClick={() => onOpen('leave')}>Đơn nghỉ phép</button>
+            <button type="button" className="btn btn-sm btn-link flex-fill text-decoration-none fw-bold" onClick={() => onOpen('shift')}>Yêu cầu đổi ca</button>
+          </>
+        ) : (
+          <button type="button" className="btn btn-sm btn-link flex-fill text-decoration-none fw-bold" onClick={() => onOpen('leave')}>Mở Trang cá nhân</button>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const Header: React.FC<HeaderProps> = ({
   username,
   onLogout,
@@ -31,7 +105,9 @@ export const Header: React.FC<HeaderProps> = ({
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const [showChangePw, setShowChangePw] = useState(false);
   const [pending, setPending] = useState(0);
+  const [isBellOpen, setIsBellOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const bellRef = useRef<HTMLDivElement>(null);
 
   const session = SessionStore.get();
   const currentUsername = username || session?.username || '';
@@ -46,9 +122,17 @@ export const Header: React.FC<HeaderProps> = ({
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setIsDropdownOpen(false);
       }
+      if (bellRef.current && !bellRef.current.contains(event.target as Node)) setIsBellOpen(false);
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { setIsDropdownOpen(false); setIsBellOpen(false); }
     };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
   }, []);
 
   // Chuông thông báo: số đơn nghỉ phép / đổi ca đang chờ duyệt (người có quyền sửa HRM)
@@ -58,13 +142,32 @@ export const Header: React.FC<HeaderProps> = ({
     AxiosClient.get<{ leave: number; shift: number }>(API_ENDPOINTS.HRM.PENDING, undefined, ctrl.signal)
       .then((r) => setPending(r.leave + r.shift))
       .catch(() => { /* bỏ qua */ });
-    return () => ctrl.abort();
-  }, [canApprove, activeTab]);
+    // Trang Nghỉ Phép & Đổi Ca báo số đơn còn lại ngay sau khi duyệt
+    const onChanged = (e: Event) => {
+      const c = (e as CustomEvent<{ leave: number; shift: number }>).detail;
+      ctrl.abort();
+      setPending(c.leave + c.shift);
+    };
+    window.addEventListener('xp:pending-changed', onChanged);
+    return () => { ctrl.abort(); window.removeEventListener('xp:pending-changed', onChanged); };
+  }, [canApprove, activeTab, isBellOpen]);
 
   const go = (tab: AppTab) => {
     setIsMobileOpen(false);
     setIsDropdownOpen(false);
     onTabChange?.(tab);
+  };
+
+  /** Từ chuông: ADMIN sang HRM > Nghỉ Phép & Đổi Ca (đúng tab), USER sang Trang cá nhân */
+  const openRequests = (kind: RequestKind) => {
+    setIsBellOpen(false);
+    if (!canApprove) { go('personal'); return; }
+    // DepartmentPage đọc các khoá này khi mở; nếu đang mở sẵn thì nghe sự kiện bên dưới
+    sessionStorage.setItem('dept', 'hrm');
+    sessionStorage.setItem('dept.hrm', 'leave');
+    sessionStorage.setItem('dept.leave', kind);
+    go('department');
+    window.dispatchEvent(new CustomEvent('xp:open-requests', { detail: kind }));
   };
 
   const navButton = (n: { tab: AppTab; label: string }, mobile = false) => (
@@ -110,26 +213,31 @@ export const Header: React.FC<HeaderProps> = ({
           </nav>
         </div>
 
-        <div className="d-flex align-items-center gap-2 gap-md-3">
+        <div className="d-flex align-items-center gap-2 gap-md-3 position-relative">
           <div className="text-end small lh-sm d-none d-sm-block">
             <div className="fw-bold text-dark text-truncate" style={{ maxWidth: 180 }}>{displayName}</div>
             <div className="text-muted" style={{ fontSize: '11px' }}>{roleLabel}</div>
           </div>
 
-          <button
-            type="button"
-            className="btn btn-light btn-sm rounded-circle position-relative p-2"
-            title={canApprove ? `${pending} đơn đang chờ duyệt` : 'Thông báo'}
-            aria-label={canApprove ? `${pending} đơn đang chờ duyệt` : 'Thông báo'}
-            onClick={() => canApprove && pending > 0 && canOpenTab('department') && go('department')}
-          >
-            🔔
-            {pending > 0 && (
-              <span className="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style={{ fontSize: 10 }}>
-                {pending > 99 ? '99+' : pending}
-              </span>
-            )}
-          </button>
+          <div ref={bellRef}>
+            <button
+              type="button"
+              className="btn btn-light btn-sm rounded-circle position-relative p-2"
+              title={canApprove ? `${pending} đơn đang chờ duyệt` : 'Thông báo'}
+              aria-label={canApprove ? `${pending} đơn đang chờ duyệt` : 'Thông báo'}
+              aria-haspopup="dialog"
+              aria-expanded={isBellOpen}
+              onClick={() => { setIsDropdownOpen(false); setIsBellOpen((v) => !v); }}
+            >
+              🔔
+              {pending > 0 && (
+                <span className="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style={{ fontSize: 10 }}>
+                  {pending > 99 ? '99+' : pending}
+                </span>
+              )}
+            </button>
+            {isBellOpen && <BellPanel canApprove={canApprove} onOpen={openRequests} />}
+          </div>
 
           <div className="position-relative" ref={dropdownRef}>
             <button

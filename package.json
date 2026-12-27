@@ -9,6 +9,8 @@
     "build": "npm --prefix xppower_frontend run build",
     "start": "npm --prefix xppower_backend start",
     "seed": "npm --prefix xppower_backend run seed",
+    "seed:data": "node xppower_backend/scripts/seed-data.js",
+    "sql": "node xppower_backend/scripts/sql.js",
     "test": "npm --prefix xppower_backend test",
     "check": "npm --prefix xppower_backend run check && npm --prefix xppower_frontend run lint && npm --prefix xppower_frontend run typecheck"
   },

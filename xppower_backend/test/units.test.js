@@ -11,7 +11,7 @@ const { _test: staff } = require('../staffController');
 const { _test: hrm } = require('../hrmController');
 const { _test: att } = require('../attendanceController');
 const { _test: assets } = require('../assetController');
-const { signToken, verifyToken, hashPassword, verifyPassword, canView, canEdit } = require('../authToken');
+const { signToken, verifyToken, hashPassword, verifyPassword, canView, canEdit, normalizePermissions } = require('../authToken');
 
 test('parseEnv: giá trị, nháy, chú thích, export, BOM', () => {
   const env = parseEnv('﻿# chú thích\nA=1\nexport B="hai ba"\nC=\'x # y\'\nD=val # cuối dòng\nE=\n bad line\nF=a=b');
@@ -44,15 +44,40 @@ test('mật khẩu: scrypt + mật khẩu cũ chưa băm', async () => {
   assert.equal(await verifyPassword(undefined, 'x'), false);
 });
 
-test('phân quyền: USER xem mọi tab nhưng không sửa được (kể cả "View + Edit"), ADMIN toàn quyền', () => {
-  const u = { role: 'USER', permissions: [{ tabName: 'Canteen', permission: 'Không được phép' }, { tabName: 'HRM', permission: 'View + Edit' }] };
-  assert.equal(canView(u, 'Canteen'), true);
-  assert.equal(canEdit(u, 'Canteen'), false);
+test('phân quyền: USER chỉ xem tab được cấp, không sửa được trang nào ngoài Trang cá nhân; ADMIN toàn quyền', () => {
+  const u = { role: 'USER', permissions: [
+    { tabName: 'Canteen', permission: 'Không được phép' },
+    { tabName: 'HRM', permission: 'View + Edit' },
+    { tabName: 'Quản lý tài sản', permission: 'View only' },
+    { tabName: 'Production', permission: 'giá trị lạ' },
+  ] };
+  assert.equal(canView(u, 'Canteen'), false);
+  assert.equal(canView(u, 'HRM'), true);
   assert.equal(canEdit(u, 'HRM'), false);
-  assert.equal(canEdit({ role: 'ADMIN', permissions: [] }, 'HRM'), true);
   assert.equal(canView(u, 'Quản lý tài sản'), true);
   assert.equal(canEdit(u, 'Quản lý tài sản'), false);
-  assert.equal(canView({ role: 'ADMIN', permissions: u.permissions }, 'Canteen'), true);
+  assert.equal(canView(u, 'Production'), false, 'giá trị lạ = Không được phép');
+  assert.equal(canView(u, 'Trang chủ'), false, 'tab thiếu = Không được phép');
+  assert.equal(canView(u, 'Trang cá nhân'), true);
+  assert.equal(canView(null, 'Trang cá nhân'), false);
+
+  // Tài khoản mới không có ma trận: chỉ Trang cá nhân
+  const fresh = { role: 'USER', permissions: [] };
+  for (const t of ['Trang chủ', 'Quản lý tài sản', 'Cài đặt', 'HRM', 'Production', 'Canteen']) assert.equal(canView(fresh, t), false, t);
+  assert.equal(canView(fresh, 'Trang cá nhân'), true);
+  // Đặt Trang cá nhân "Không được phép" cũng không khoá được
+  assert.equal(canView({ role: 'USER', permissions: [{ tabName: 'Trang cá nhân', permission: 'Không được phép' }] }, 'Trang cá nhân'), true);
+
+  const admin = { role: 'ADMIN', permissions: u.permissions };
+  assert.equal(canView(admin, 'Canteen'), true);
+  assert.equal(canEdit(admin, 'HRM'), true);
+
+  const norm = normalizePermissions([{ tabName: 'HRM', permission: 'View only' }, { tabName: 'Lạ', permission: 'View + Edit' }]);
+  assert.equal(norm.length, 7);
+  assert.deepEqual(norm.find((p) => p.tabName === 'HRM'), { tabName: 'HRM', permission: 'View only' });
+  assert.deepEqual(norm.find((p) => p.tabName === 'Trang cá nhân'), { tabName: 'Trang cá nhân', permission: 'View + Edit' });
+  assert.ok(!norm.some((p) => p.tabName === 'Lạ'));
+  assert.deepEqual(normalizePermissions(null).filter((p) => p.permission !== 'Không được phép').map((p) => p.tabName), ['Trang cá nhân']);
 });
 
 test('ngày giờ', () => {

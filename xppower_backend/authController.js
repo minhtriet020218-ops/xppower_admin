@@ -3,7 +3,7 @@ const pool = require('./db');
 const { config } = require('./config');
 const { logAudit } = require('./audit');
 const {
-  signToken, createLimiter, hashPassword, verifyPassword, isHashed,
+  signToken, createLimiter, hashPassword, verifyPassword, isHashed, normalizePermissions,
 } = require('./authToken');
 
 // Giới hạn: 10 lần sai / (IP + username) và 50 lần sai / IP trong 15 phút (chống dò nhiều username từ 1 IP)
@@ -16,7 +16,7 @@ const sessionPayload = (u) => ({
   username: u.username,
   fullName: u.full_name,
   role: u.role,
-  permissions: Array.isArray(u.permissions) ? u.permissions : [],
+  permissions: normalizePermissions(u.permissions),
 });
 
 // POST /api/v1/auth/login  { username, password | passwordHash, rememberMe }
@@ -74,7 +74,7 @@ exports.me = (req, res) => {
     username: req.user.username,
     fullName: req.user.fullName,
     role: req.user.role,
-    permissions: req.user.permissions,
+    permissions: normalizePermissions(req.user.permissions),
   });
 };
 

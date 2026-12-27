@@ -39,12 +39,30 @@ export const DepartmentPage: React.FC<PageProps> = ({ onLogout, onTabChange }) =
     remember('dept.hrm', ['dashboard', 'staff', 'attendance', 'evaluation', 'leave', 'report'] as const, 'dashboard'));
   const [prodSubTab, setProdSubTabState] = useState<ProdSubTabType>(() =>
     remember('dept.prod', ['dashboard', 'lines', 'map', 'staff'] as const, 'dashboard'));
-  const [leaveView, setLeaveView] = useState<LeaveView>('leave');
+  const [leaveView, setLeaveViewState] = useState<LeaveView>(() => remember('dept.leave', ['leave', 'shift'] as const, 'leave'));
   const [pending, setPending] = useState({ leave: 0, shift: 0 });
 
   const setActiveDept = (d: Dept) => { setActiveDeptState(d); sessionStorage.setItem('dept', d); };
   const setHrmSubTab = (t: HrmSubTabType) => { setHrmSubTabState(t); sessionStorage.setItem('dept.hrm', t); };
+  const setLeaveView = (v: LeaveView) => { setLeaveViewState(v); sessionStorage.setItem('dept.leave', v); };
   const setProdSubTab = (t: ProdSubTabType) => { setProdSubTabState(t); sessionStorage.setItem('dept.prod', t); };
+
+  // Bấm đơn trong chuông thông báo (Header) khi đang ở sẵn trang Bộ phận
+  useEffect(() => {
+    const open = (e: Event) => {
+      setActiveDeptState('hrm');
+      setHrmSubTabState('leave');
+      setLeaveViewState((e as CustomEvent<LeaveView>).detail);
+    };
+    window.addEventListener('xp:open-requests', open);
+    return () => window.removeEventListener('xp:open-requests', open);
+  }, []);
+
+  /** Sau khi duyệt: cập nhật badge ở sidebar và chuông trên Header */
+  const handlePendingChanged = (c: { leave: number; shift: number }) => {
+    setPending(c);
+    window.dispatchEvent(new CustomEvent('xp:pending-changed', { detail: c }));
+  };
 
   // Số đơn chờ duyệt cho badge trên sidebar HRM
   useEffect(() => {
@@ -99,7 +117,7 @@ export const DepartmentPage: React.FC<PageProps> = ({ onLogout, onTabChange }) =
           {hrmSubTab === 'dashboard' && <HrmDashboardPage onNavigate={setHrmSubTab} onOpenRequests={openLeave} />}
           {hrmSubTab === 'staff' && <HrmStaffPage onNavigate={setHrmSubTab} canEdit={hrmEditable} pendingShift={pending.shift} onOpenShiftRequests={() => openLeave('shift')} />}
           {hrmSubTab === 'attendance' && <HrmAttendancePage canEdit={hrmEditable} />}
-          {hrmSubTab === 'leave' && <HrmLeavePage canEdit={hrmEditable} view={leaveView} onViewChange={setLeaveView} onChanged={setPending} />}
+          {hrmSubTab === 'leave' && <HrmLeavePage canEdit={hrmEditable} view={leaveView} onViewChange={setLeaveView} onChanged={handlePendingChanged} />}
           {hrmSubTab === 'evaluation' && <HrmPlaceholderPage title="Đánh Giá Nhân Sự" icon="⭐" onNavigate={setHrmSubTab} />}
           {hrmSubTab === 'report' && <HrmReportPage />}
         </DepartmentLayout>
